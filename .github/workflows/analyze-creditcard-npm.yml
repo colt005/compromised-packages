@@ -1,0 +1,293 @@
+name: Analyze Suspicious creditcard.js NPM Releases
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden-Runner
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: audit
+
+      - name: Download suspicious packages
+        run: |
+          mkdir -p /tmp/cc-analysis
+          cd /tmp/cc-analysis
+          curl -sL "https://registry.npmjs.org/creditcard.js/-/creditcard.js-3.0.59.tgz" -o creditcard.js-3.0.59.tgz
+          curl -sL "https://registry.npmjs.org/creditcard.js/-/creditcard.js-3.0.60.tgz" -o creditcard.js-3.0.60.tgz
+          curl -sL "https://registry.npmjs.org/creditcard.js/-/creditcard.js-3.0.61.tgz" -o creditcard.js-3.0.61.tgz
+          echo "=== Package sizes ==="
+          ls -lh *.tgz
+
+      - name: Extract and compare file structures
+        run: |
+          cd /tmp/cc-analysis
+          for ver in 3.0.59 3.0.60 3.0.61; do
+            mkdir -p "pkg-$ver"
+            tar xzf "creditcard.js-$ver.tgz" -C "pkg-$ver" --strip-components=1
+          done
+
+          echo "=== v3.0.59 contents (baseline / legitimate) ==="
+          find pkg-3.0.59 -type f | sort
+
+          echo ""
+          echo "=== v3.0.60 contents (SUSPICIOUS - binding.gyp + index.js) ==="
+          find pkg-3.0.60 -type f | sort
+
+          echo ""
+          echo "=== v3.0.61 contents (SUSPICIOUS - missing dist/) ==="
+          find pkg-3.0.61 -type f | sort
+
+      - name: Compare package.json scripts across versions
+        run: |
+          cd /tmp/cc-analysis
+          echo "=== v3.0.59 scripts (legitimate) ==="
+          jq '.scripts | {preinstall, postinstall, prepublishOnly, postpublish}' pkg-3.0.59/package.json
+
+          echo ""
+          echo "=== v3.0.60 scripts (hooks DISABLED via ca-pinst - attack via binding.gyp) ==="
+          jq '.scripts | {ignore_prei, ignore_posti, prepublishOnly, postpublish}' pkg-3.0.60/package.json
+
+          echo ""
+          echo "=== v3.0.61 scripts (hooks RE-ENABLED, missing dist/) ==="
+          jq '.scripts | {preinstall, postinstall, prepublishOnly, postpublish}' pkg-3.0.61/package.json
+
+      - name: Show binding.gyp attack vector in v3.0.60
+        run: |
+          echo "=== v3.0.60 binding.gyp (auto-executes node index.js via node-gyp) ==="
+          cat /tmp/cc-analysis/pkg-3.0.60/binding.gyp
+          echo ""
+          echo "EXPLANATION: npm auto-invokes node-gyp when binding.gyp is present."
+          echo "The GYP <!(cmd) shell expansion evaluates 'node index.js > /dev/null 2>&1'"
+          echo "silently as part of resolving the sources list - before any build occurs."
+
+      - name: Deobfuscate index.js (ROT-25 + AES-128-GCM double layer)
+        run: |
+          cd /tmp/cc-analysis
+          node -e "
+          const fs = require('fs');
+          const code = fs.readFileSync('pkg-3.0.60/index.js', 'utf8');
+
+          console.log('index.js size:', code.length, 'bytes (ROT-25 + char-code array)');
+
+          // Decode ROT-25 outer layer
+          const match = code.match(/\((\[[\d,\s]+\])\.map\(function\(c\)\{return String\.fromCharCode\(c\)\}\)\.join\(\"\"\),(\d+)\)/);
+          const arr = JSON.parse(match[1]);
+          const n = parseInt(match[2]);
+          console.log('ROT shift:', n, '| Array length:', arr.length);
+
+          const s = arr.map(c => String.fromCharCode(c)).join('');
+          const decoded = s.replace(/[a-zA-Z]/g, c => {
+            const b = c <= 'Z' ? 65 : 97;
+            return String.fromCharCode(((c.charCodeAt(0) - b + n) % 26) + b);
+          });
+
+          // Show structure (hide raw hex blobs)
+          const lines = decoded.split('\n');
+          for (const line of lines.slice(0, 20)) {
+            const trimmed = line.trim();
+            if (trimmed.length > 300 && /^[0-9a-f\",\\\\]+$/i.test(trimmed)) {
+              console.log('[AES ciphertext hex blob, ' + trimmed.length + ' chars]');
+            } else {
+              console.log(line);
+            }
+          }
+          "
+
+      - name: Decrypt AES-128-GCM payload 1 - Bun runtime downloader
+        run: |
+          cd /tmp/cc-analysis
+          node -e "
+          const crypto = require('crypto');
+          const fs = require('fs');
+          const code = fs.readFileSync('pkg-3.0.60/index.js', 'utf8');
+
+          const arr = JSON.parse(code.match(/\((\[[\d,\s]+\])\.map/)[1]);
+          const n = parseInt(code.match(/\.join\(\"\"\),(\d+)\)/)[1]);
+          const s = arr.map(c => String.fromCharCode(c)).join('');
+          const decoded = s.replace(/[a-zA-Z]/g, c => {
+            const b = c <= 'Z' ? 65 : 97;
+            return String.fromCharCode(((c.charCodeAt(0) - b + n) % 26) + b);
+          });
+
+          const calls = [...decoded.matchAll(/_d\(\"([0-9a-f]+)\",\"([0-9a-f]+)\",\"([0-9a-f]+)\",\"([0-9a-f]+)\"\)/g)];
+
+          function aesDecrypt(k, i, a, c) {
+            const d = crypto.createDecipheriv('aes-128-gcm', Buffer.from(k,'hex'), Buffer.from(i,'hex'), {authTagLength:16});
+            d.setAuthTag(Buffer.from(a,'hex'));
+            return Buffer.concat([d.update(Buffer.from(c,'hex')), d.final()]).toString('utf8');
+          }
+
+          const [_,k1,i1,a1,c1] = calls[0];
+          const p1 = aesDecrypt(k1,i1,a1,c1);
+          console.log('=== PAYLOAD #1 (Bun runtime downloader) ===');
+          console.log(p1);
+          "
+
+      - name: Decrypt AES-128-GCM payload 2 - GitHub credential stealer (metadata)
+        run: |
+          cd /tmp/cc-analysis
+          node -e "
+          const crypto = require('crypto');
+          const fs = require('fs');
+          const code = fs.readFileSync('pkg-3.0.60/index.js', 'utf8');
+
+          const arr = JSON.parse(code.match(/\((\[[\d,\s]+\])\.map/)[1]);
+          const n = parseInt(code.match(/\.join\(\"\"\),(\d+)\)/)[1]);
+          const s = arr.map(c => String.fromCharCode(c)).join('');
+          const decoded = s.replace(/[a-zA-Z]/g, c => {
+            const b = c <= 'Z' ? 65 : 97;
+            return String.fromCharCode(((c.charCodeAt(0) - b + n) % 26) + b);
+          });
+
+          const calls = [...decoded.matchAll(/_d\(\"([0-9a-f]+)\",\"([0-9a-f]+)\",\"([0-9a-f]+)\",\"([0-9a-f]+)\"\)/g)];
+
+          function aesDecrypt(k, i, a, c) {
+            const d = crypto.createDecipheriv('aes-128-gcm', Buffer.from(k,'hex'), Buffer.from(i,'hex'), {authTagLength:16});
+            d.setAuthTag(Buffer.from(a,'hex'));
+            return Buffer.concat([d.update(Buffer.from(c,'hex')), d.final()]).toString('utf8');
+          }
+
+          const [_,k2,i2,a2,c2] = calls[1];
+          const p2 = aesDecrypt(k2,i2,a2,c2);
+          console.log('Payload #2 size:', p2.length, 'bytes (_0x obfuscated)');
+
+          // Extract string array for analysis
+          const arrFuncMatch = p2.match(/function _0x(\w+)\(\)\{const (\w+)=(\[[^\]]{100,}\])/);
+          if (arrFuncMatch) {
+            const arr2 = eval(arrFuncMatch[3]);
+            console.log('String array entries:', arr2.length);
+          }
+
+          // Count process.env access
+          const envRefs = (p2.match(/process\['env'\]|process\.env/g) || []).length;
+          console.log('process.env references:', envRefs);
+
+          // Security-related terms
+          const terms = [...new Set((p2.match(/github|token|npm|secret|password|credential|C2/gi) || []).map(s=>s.toLowerCase()))];
+          console.log('Security-related terms found:', terms.join(', '));
+
+          // Exported API symbols
+          const exports2 = [...p2.matchAll(/['\"](githubJson|githubHeaders|githubFetch|[a-z]+[A-Z][a-zA-Z]+)['\"]:\s*\(\)=>/g)].map(m=>m[1]);
+          console.log('Exported functions:', [...new Set(exports2)].join(', '));
+          "
+
+      - name: Show execution chain in decoded index.js
+        run: |
+          cd /tmp/cc-analysis
+          node -e "
+          const crypto = require('crypto');
+          const fs = require('fs');
+          const code = fs.readFileSync('pkg-3.0.60/index.js', 'utf8');
+
+          const arr = JSON.parse(code.match(/\((\[[\d,\s]+\])\.map/)[1]);
+          const n = parseInt(code.match(/\.join\(\"\"\),(\d+)\)/)[1]);
+          const s = arr.map(c => String.fromCharCode(c)).join('');
+          const decoded = s.replace(/[a-zA-Z]/g, c => {
+            const b = c <= 'Z' ? 65 : 97;
+            return String.fromCharCode(((c.charCodeAt(0) - b + n) % 26) + b);
+          });
+
+          // Extract the execution block (after decryption calls)
+          const execMatch = decoded.match(/const _fs=await import\(\"node:fs\"\)[\s\S]{0,600}/);
+          if (execMatch) {
+            console.log('=== EXECUTION BLOCK ===');
+            console.log(execMatch[0]);
+          }
+          "
+
+      - name: Verify v3.0.61 missing dist files
+        run: |
+          echo "=== v3.0.59 dist/ contents (legitimate) ==="
+          ls -lh /tmp/cc-analysis/pkg-3.0.59/dist/
+
+          echo ""
+          echo "=== v3.0.61 dist/ directory ==="
+          if [ -d /tmp/cc-analysis/pkg-3.0.61/dist ]; then
+            ls -lh /tmp/cc-analysis/pkg-3.0.61/dist/
+          else
+            echo "MISSING: dist/ directory does not exist in v3.0.61"
+            echo "package.json declares files:[\"dist\"] and main:dist/creditcard.js"
+            echo "Anyone importing this package will get MODULE_NOT_FOUND error"
+          fi
+
+      - name: Check npm publish metadata - who published each version
+        run: |
+          echo "=== Publish metadata per version ==="
+          for ver in 3.0.59 3.0.60 3.0.61; do
+            echo "--- v$ver ---"
+            curl -s "https://registry.npmjs.org/creditcard.js/$ver" | \
+              python3 -c "
+          import sys, json
+          d = json.load(sys.stdin)
+          user = d.get('_npmUser', {})
+          tp = user.get('trustedPublisher', {})
+          t = d.get('time', 'N/A')
+          print(f'  Publisher: {user.get(\"name\")} <{user.get(\"email\")}>')
+          if tp:
+              print(f'  Trusted publisher: {tp.get(\"id\")} (OIDC: {tp.get(\"oidcConfigId\",\"N/A\")})')
+          else:
+              print('  Trusted publisher: NONE - published with a PAT/password')
+              "
+          done
+
+      - name: Summary
+        run: |
+          echo "============================================="
+          echo " creditcard.js SUPPLY CHAIN ATTACK SUMMARY  "
+          echo "============================================="
+          echo ""
+          echo "Package: creditcard.js (https://github.com/ContaAzul/creditcard.js)"
+          echo "Legitimate latest on GitHub: v3.0.59 (May 26, 2026)"
+          echo ""
+          echo "COMPROMISED VERSIONS:"
+          echo ""
+          echo "  v3.0.60 (published June 4, 2026 via GitHub Actions - CI COMPROMISED)"
+          echo "  ─────────────────────────────────────────────────────────────────────"
+          echo "  Attack vector: binding.gyp auto-invokes node-gyp during npm install"
+          echo "  Trigger:       GYP shell expansion runs 'node index.js' silently"
+          echo "  Layer 1:       index.js - ROT-25 obfuscated (4.4MB char-code array)"
+          echo "  Layer 2:       AES-128-GCM encrypted Payload #1 (Bun downloader)"
+          echo "  Layer 3:       AES-128-GCM encrypted Payload #2 (685KB _0x obfuscated)"
+          echo "  Payload #1:    Downloads Bun runtime from github.com/oven-sh/bun"
+          echo "  Payload #2:    GitHub API credential stealer"
+          echo "                 - githubFetch / githubHeaders / githubJson functions"
+          echo "                 - 131+ process.env accesses (GITHUB_TOKEN, NPM_TOKEN, etc.)"
+          echo "                 - Targets: private_key, password, token, secret, credential"
+          echo "                 - Executes via Bun runtime, cleans up temp file after"
+          echo ""
+          echo "  v3.0.61 (published June 8, 2026 MANUALLY by dedicio@gmail.com)"
+          echo "  ─────────────────────────────────────────────────────────────────"
+          echo "  Anomaly:       Published outside of GitHub Actions trusted pipeline"
+          echo "  Content:       Missing dist/ directory - library is non-functional"
+          echo "  Scripts:       postinstall re-enabled: 'yarn simple-git-hooks'"
+          echo "                 preinstall: 'yarn dlx only-allow yarn'"
+          echo "  Assessment:    Likely an incomplete/failed remediation attempt"
+          echo "                 OR a second-stage attack with hooks re-enabled"
+          echo ""
+          echo "ATTACK FLOW (v3.0.60):"
+          echo "  1. Victim: npm install creditcard.js (or yarn add creditcard.js)"
+          echo "  2. npm detects binding.gyp -> auto-invokes node-gyp"
+          echo "  3. node-gyp evaluates GYP sources: node index.js (output suppressed)"
+          echo "  4. index.js decrypts + executes Bun downloader in memory"
+          echo "  5. Downloads Bun v1.3.13 to /tmp/b-XXXXX/"
+          echo "  6. Decrypts 685KB credential stealer to /tmp/pXXXXXX.js"
+          echo "  7. Executes: bun run /tmp/pXXXXXX.js"
+          echo "  8. Stealer harvests env vars (GITHUB_TOKEN, NPM_TOKEN, etc.)"
+          echo "  9. GitHub API calls exfiltrate credentials/secrets"
+          echo " 10. Temp file deleted to cover tracks"
+          echo ""
+          echo "CI/CD COMPROMISE INDICATOR:"
+          echo "  v3.0.58, 3.0.59: GitHub Actions OIDC (oidc:8dcdcd9c-5f82-...)"
+          echo "  v3.0.60:         SAME GitHub Actions OIDC - CI pipeline compromised"
+          echo "  v3.0.61:         Manual publish by dedicio@gmail.com - bypass of CI"
+          echo ""
+          echo "AFFECTED USERS:"
+          echo "  Any project that ran 'npm install' or 'yarn add creditcard.js'"
+          echo "  between June 4-8, 2026 and had node-gyp available"
